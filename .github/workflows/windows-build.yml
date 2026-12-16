@@ -1,0 +1,273 @@
+name: Windows build (MSVC)
+
+# Builds the ACPICA Windows binaries from generate/msvc2017/AcpiComponents.sln
+# with the newest Visual Studio found on the runner. Started by hand only
+# (Actions tab -> "Windows build (MSVC)" -> "Run workflow").
+#
+# The solution is built as it is in the repository; everything the 2017
+# projects assume about the build machine is supplied from here instead:
+#
+# - Toolset/SDK: the projects ask for PlatformToolset v141 and Windows SDK 8.1,
+#   neither of which is installed on the hosted runners. Both are overridden on
+#   the msbuild command line (toolset of the newest Visual Studio, newest
+#   installed Windows 10/11 SDK).
+# - Platform: the solution only defines x86 (Win32 projects). For a 64-bit
+#   build (proof of concept) the checked-out solution and project files are
+#   rewritten in place from Win32/x86 to x64 before msbuild runs; nothing else
+#   in them changes. The sources then select platform/acwin64.h through the
+#   compiler's predefined _WIN64 (see platform/acenv.h).
+# - flex, bison, m4: AslCompiler.vcxproj runs them as custom build steps and
+#   expects them on PATH. The MSYS2 copies preinstalled on the runner are used.
+# - \acpica: several projects pass absolute paths on the current drive to
+#   bscmake/link (e.g. /o"/acpica/generate/msvc2017/AslCompiler/AslCompiler.bsc").
+#   A directory junction <drive>:\acpica -> workspace makes them resolve.
+# - libraries\: every project copies its result to ..\..\libraries. The
+#   directory is created up front, because the projects create it with a racy
+#   "if NOT EXIST ... mkdir" (and Examples.vcxproj does not create it at all),
+#   which breaks parallel (/m) builds.
+#
+# Result: artifact "acpica-windows-<platform>-<configuration>-<sha>" with the contents
+# of libraries\ (iasl, acpiexec, acpidump, acpibin, acpihelp, acpisrc,
+# acpixtract, examples, acpica.lib), BUILD-INFO.txt and msbuild.log.
+#
+# Apart from actions/upload-artifact (pinned to a commit) no actions are used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Solution configuration'
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      platform:
+        description: 'Target platform (x64 is a proof of concept: the projects are converted on the fly)'
+        type: choice
+        options: [x86, x64]
+        default: x86
+      runner:
+        description: 'Runner image'
+        type: choice
+        options: [windows-latest, windows-2025, windows-2022]
+        default: windows-latest
+      toolset:
+        description: 'MSVC platform toolset (auto = the one of the newest Visual Studio on the runner; e.g. v143, v145)'
+        type: string
+        default: auto
+
+permissions:
+  contents: read
+
+env:
+  CONFIGURATION: ${{ inputs.configuration }}
+  PLATFORM: ${{ inputs.platform }}
+  TOOLSET_INPUT: ${{ inputs.toolset }}
+  SOLUTION: generate\msvc2017\AcpiComponents.sln
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        shell: bash
+        # core.autocrlf=false: keep LF line endings, the lexer/parser sources
+        # are fed to the MSYS2 flex/bison/m4.
+        run: |
+          set -euo pipefail
+          git init -q .
+          git config core.autocrlf false
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Locate Visual Studio and select the toolset
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+
+          $common = @('-latest', '-products', '*', '-requires', 'Microsoft.Component.MSBuild')
+          $vs = & $vswhere @common -format json | ConvertFrom-Json | Select-Object -First 1
+          if (-not $vs) { throw 'No Visual Studio installation with MSBuild found' }
+          $msbuild = & $vswhere @common -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw 'MSBuild.exe not found' }
+
+          $toolset = $env:TOOLSET_INPUT
+          if (-not $toolset -or $toolset -eq 'auto') {
+            $major = [int]$vs.installationVersion.Split('.')[0]
+            $toolset = @{ 15 = 'v141'; 16 = 'v142'; 17 = 'v143'; 18 = 'v145' }[$major]
+            if (-not $toolset) {
+              throw "Unknown Visual Studio major version $major; start the workflow with an explicit 'toolset' input"
+            }
+          }
+
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          @(
+            "MSBUILD_EXE=$msbuild"
+            "TOOLSET=$toolset"
+            "VS_NAME=$($vs.displayName) $($vs.installationVersion)"
+            "ARTIFACT_NAME=acpica-windows-$env:PLATFORM-$env:CONFIGURATION-$short"
+          ) | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+
+          Write-Host "Visual Studio : $($vs.displayName) $($vs.installationVersion)"
+          Write-Host "MSBuild       : $msbuild"
+          Write-Host "Toolset       : $toolset"
+
+      - name: Locate flex, bison and m4 (MSYS2)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msysBin = 'C:\msys64\usr\bin'
+          if (-not (Test-Path "$msysBin\bash.exe")) { throw "MSYS2 not found in $msysBin" }
+
+          $tools = 'flex', 'bison', 'm4'
+          $missing = @($tools | Where-Object { -not (Test-Path "$msysBin\$_.exe") })
+          if ($missing.Count -gt 0) {
+            Write-Host "Installing with pacman: $missing"
+            & "$msysBin\pacman.exe" -S --noconfirm --needed --noprogressbar @missing
+            if ($LASTEXITCODE -ne 0) { throw "pacman failed with exit code $LASTEXITCODE" }
+          }
+          foreach ($t in $tools) {
+            $version = & "$msysBin\$t.exe" --version | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0) { throw "$t does not run" }
+            Write-Host $version
+          }
+          "MSYS_BIN=$msysBin" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+
+      - name: Prepare the tree
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path libraries | Out-Null
+
+          # <drive>:\acpica -> workspace, for the absolute /acpica/... paths in the projects
+          $link = Join-Path ((Get-Item $env:GITHUB_WORKSPACE).PSDrive.Root) 'acpica'
+          if ((Get-Item $env:GITHUB_WORKSPACE).FullName.TrimEnd('\') -ieq $link) {
+            Write-Host "Workspace already is $link"
+          } elseif (Test-Path $link) {
+            throw "$link already exists"
+          } else {
+            New-Item -ItemType Junction -Path $link -Target $env:GITHUB_WORKSPACE | Out-Null
+            Write-Host "Junction $link -> $env:GITHUB_WORKSPACE"
+          }
+
+      - name: Convert the projects to x64
+        if: inputs.platform == 'x64'
+        # The projects only have Win32 configurations and every setting in them
+        # is conditioned on '<configuration>|Win32', so the platform cannot be
+        # switched from the msbuild command line. The WIN32 preprocessor
+        # definition is left alone on purpose (it is defined on 64-bit Windows
+        # too).
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'generate\msvc2017'
+          foreach ($file in Get-ChildItem $dir -File | Where-Object { $_.Extension -in '.sln', '.vcxproj' }) {
+            $old = [IO.File]::ReadAllText($file.FullName)
+            $new = $old.Replace('|Win32', '|x64').Replace('|x86', '|x64')
+            $new = $new.Replace('<Platform>Win32</Platform>', '<Platform>x64</Platform>')
+            $new = $new.Replace('<TargetEnvironment>Win32</TargetEnvironment>', '<TargetEnvironment>X64</TargetEnvironment>')
+            if ($new -ceq $old) { throw "$($file.Name): nothing to convert" }
+            [IO.File]::WriteAllText($file.FullName, $new)
+            Write-Host "converted $($file.Name)"
+          }
+          $left = @(Select-String -Path "$dir\*.sln", "$dir\*.vcxproj" -Pattern 'Win32|x86' -CaseSensitive)
+          if ($left.Count -gt 0) { $left | ForEach-Object { Write-Host $_ }; throw 'Win32/x86 left in the converted files' }
+
+      - name: Build
+        run: |
+          # MSYS2 goes to the end of PATH so that it cannot shadow any Windows tool
+          $env:PATH = "$env:PATH;$env:MSYS_BIN"
+          & $env:MSBUILD_EXE $env:SOLUTION `
+            /nologo /m /v:minimal `
+            /t:Build `
+            "/p:Configuration=$env:CONFIGURATION" `
+            "/p:Platform=$env:PLATFORM" `
+            "/p:PlatformToolset=$env:TOOLSET" `
+            /p:WindowsTargetPlatformVersion=10.0 `
+            "/flp:LogFile=$env:RUNNER_TEMP\msbuild.log;Verbosity=normal;Encoding=UTF-8"
+          exit $LASTEXITCODE
+
+      - name: Check and smoke-test the binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suffix = if ($env:CONFIGURATION -eq 'Debug') { '_dbg' } else { '' }
+          $expected = @('iasl', 'acpiexec', 'acpidump', 'acpibin', 'acpihelp', 'acpisrc', 'acpixtract', 'examples' |
+            ForEach-Object { "$_$suffix.exe" }) + "acpica$suffix.lib"
+          $missing = @($expected | Where-Object { -not (Test-Path "libraries\$_") })
+          if ($missing.Count -gt 0) { throw "Missing build results: $missing" }
+
+          # Machine type from the PE header: the build must match the requested platform
+          $want = if ($env:PLATFORM -eq 'x64') { 0x8664 } else { 0x014c }
+          foreach ($exe in Get-ChildItem libraries -Filter *.exe) {
+            $bytes = [IO.File]::ReadAllBytes($exe.FullName)
+            $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4)
+            if ($machine -ne $want) {
+              throw ('{0}: PE machine 0x{1:x4}, expected 0x{2:x4} ({3})' -f $exe.Name, $machine, $want, $env:PLATFORM)
+            }
+          }
+          Write-Host "All executables are $env:PLATFORM"
+
+          & "libraries\iasl$suffix.exe" -v
+          if ($LASTEXITCODE -ne 0) { throw "iasl -v failed with exit code $LASTEXITCODE" }
+
+      - name: Collect the results
+        if: always()
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          if (Test-Path libraries) { Copy-Item libraries\* $dist -ErrorAction SilentlyContinue }
+          if (Test-Path "$env:RUNNER_TEMP\msbuild.log") { Copy-Item "$env:RUNNER_TEMP\msbuild.log" $dist }
+
+          $files = @(Get-ChildItem $dist -File | Where-Object { $_.Extension -in '.exe', '.lib' } | Sort-Object Name)
+          $info = @(
+            "repository:    $env:GITHUB_REPOSITORY"
+            "ref:           $env:GITHUB_REF"
+            "commit:        $env:GITHUB_SHA"
+            "run:           $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            "runner image:  $env:ImageOS $env:ImageVersion"
+            "visual studio: $env:VS_NAME"
+            "toolset:       $env:TOOLSET"
+            "configuration: $env:CONFIGURATION"
+            "platform:      $env:PLATFORM"
+            ''
+            'SHA256'
+          )
+          $info += $files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
+          $info | Set-Content -Path "$dist\BUILD-INFO.txt" -Encoding utf8
+
+          $summary = @(
+            "### Windows build: $env:CONFIGURATION, $env:PLATFORM, $env:TOOLSET"
+            ''
+            "$env:VS_NAME on $env:ImageOS $env:ImageVersion, commit ``$env:GITHUB_SHA``"
+            ''
+          )
+          if ($files.Count -gt 0) {
+            $summary += '| File | Size (bytes) |', '|---|---:|'
+            $summary += $files | ForEach-Object { "| $($_.Name) | $($_.Length) |" }
+          } else {
+            $summary += 'No binaries were produced.'
+          }
+          $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Build log summary
+        if: failure()
+        run: |
+          $log = "$env:RUNNER_TEMP\msbuild.log"
+          $lines = if (Test-Path $log) {
+            $errors = @(Select-String -Path $log -Pattern '(: (fatal )?error |MSB\d{4})' | ForEach-Object { $_.Line.Trim() } | Select-Object -Unique -First 60)
+            if ($errors.Count -gt 0) { $errors } else { Get-Content $log -Tail 100 }
+          } else { '(no msbuild log)' }
+          @('', '### Build failed: errors from the msbuild log', '```') + $lines + '```' |
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload the artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT_NAME || format('acpica-windows-{0}-{1}', inputs.platform, github.run_id) }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
