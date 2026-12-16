@@ -16,9 +16,7 @@
 
 /* Low-level I/O (_open, _read, ...), as in acwin.h */
 
-#ifdef _MSC_VER
 #include <io.h>
-#endif
 
 #define ACPI_USE_STANDARD_HEADERS
 #define ACPI_USE_SYSTEM_CLIBRARY
@@ -44,6 +42,7 @@
 #define _CRT_NONSTDC_NO_DEPRECATE
 #endif
 
+#ifdef _MSC_VER
 /* warn C4201: nonstandard extension used : nameless struct/union */
 #pragma warning( disable: 4201)
 /* warn C4068: unknown pragma */
@@ -52,13 +51,16 @@
 #pragma warning( disable: 4214)
 /* As in acwin.h: the pop in acmsvcex.h must restore the settings above */
 #pragma warning( push)
+#endif
 
 #define ACPI_MACHINE_WIDTH          64
 
 /*
  * Map low I/O functions for MS. This allows us to disable MS language
- * extensions for maximum portability.
+ * extensions for maximum portability. Other compilers for Windows (MinGW-w64
+ * based GCC and Clang) provide the POSIX names themselves.
  */
+#ifdef _MSC_VER
 #define open            _open
 #define read            _read
 #define write           _write
@@ -82,6 +84,7 @@
 #define S_IREAD         _S_IREAD
 #define S_IWRITE        _S_IWRITE
 #define S_IFDIR         _S_IFDIR
+#endif /* _MSC_VER */
 
 /*
  * Handle platform- and compiler-specific assembly language differences.
