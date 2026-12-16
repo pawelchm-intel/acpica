@@ -14,6 +14,12 @@
 #ifndef __ACWIN64_H__
 #define __ACWIN64_H__
 
+/* Low-level I/O (_open, _read, ...), as in acwin.h */
+
+#ifdef _MSC_VER
+#include <io.h>
+#endif
+
 #define ACPI_USE_STANDARD_HEADERS
 #define ACPI_USE_SYSTEM_CLIBRARY
 
@@ -38,6 +44,14 @@
 #define _CRT_NONSTDC_NO_DEPRECATE
 #endif
 
+/* warn C4201: nonstandard extension used : nameless struct/union */
+#pragma warning( disable: 4201)
+/* warn C4068: unknown pragma */
+#pragma warning( disable: 4068)
+/* warn C4214: bit field types other than int */
+#pragma warning( disable: 4214)
+/* As in acwin.h: the pop in acmsvcex.h must restore the settings above */
+#pragma warning( push)
 
 #define ACPI_MACHINE_WIDTH          64
 
@@ -52,7 +66,11 @@
 #define stat            _stat
 #define fstat           _fstat
 #define mkdir           _mkdir
+#define fileno          _fileno
+#define isatty          _isatty
+#if _MSC_VER < 1900
 #define snprintf        _snprintf
+#endif
 #if _MSC_VER <= 1200 /* Versions below VC++ 6 */
 #define vsnprintf       _vsnprintf
 #endif
